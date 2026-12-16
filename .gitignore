@@ -1,0 +1,11 @@
+# Keep machine-specific configuration, binaries and test recordings out of Git.
+api-settings.json
+inline-install.json
+.env
+.env.*
+runtime/node.exe
+*.bak
+*.asar
+*.zip
+*.jsonl
+*.log

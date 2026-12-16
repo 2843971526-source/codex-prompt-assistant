@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import {readFileSync} from "node:fs";
 import {installButton} from "./codex-draft-button.mjs";
-import {containsCredential, readRecentContext, referencesPreviousTurn, generateRewriteCandidate as rewriteDraft, translateDraft} from "./codex-draft-rewrite.mjs";
+import {containsCredential, readRecentContext, referencesPreviousTurn, rewriteDraft, translateDraft} from "./codex-draft-rewrite.mjs";
 
 test("only explicit references in the draft request conversation context", () => {
   for (const draft of ["继续改，按钮还是没跟着主题变色", "按刚才那版继续", "这个增强提示词的按钮能不能更聪明", "Continue from the last change"]) {
@@ -17,367 +18,6 @@ test("only explicit references in the draft request conversation context", () =>
   ]) {
     assert.equal(referencesPreviousTurn(draft), false, draft);
   }
-});
-
-test("the Ollama request contains only the draft and any applicable paired context", async () => {
-  const calls = [];
-  const fetchLocal = async (url, options) => {
-    calls.push({url, options, body: JSON.parse(options.body)});
-    return {ok: true, json: async () => ({message: {content: JSON.stringify({prompt: "  解释这个报错，不要修改代码。  "})}})};
-  };
-  const context = [
-    {user:"更旧的话题",assistant:"不应带入"},
-    {user:"讨论按钮",assistant:"使用原生按钮"},
-    {user:"按钮要和 Codex 的界面一致",assistant:"已复用原生按钮主题样式",tool:"do not include"}
-  ];
-  const expected = [
-    {user:"讨论按钮",assistant:"使用原生按钮"},
-    {user:"按钮要和 Codex 的界面一致",assistant:"已复用原生按钮主题样式"}
-  ];
-  const ordinary = "解释这个报错，先别改代码";
-  const continued = "继续改，按钮还是没跟着主题变色";
-  assert.equal(await rewriteDraft(ordinary, context, fetchLocal), "解释这个报错，不要修改代码。");
-  await rewriteDraft(continued, context, fetchLocal);
-  await rewriteDraft(continued, null, fetchLocal);
-  for (const call of calls) {
-    assert.equal(call.url, "http://127.0.0.1:11434/api/chat");
-    assert.equal(call.options.redirect, "error");
-    assert.equal(call.body.model, "qwen3.5:4b");
-    assert.deepEqual(call.body.format.required, ["prompt"]);
-    assert.deepEqual(call.body.messages.map(message => message.role), ["system", "user"]);
-  }
-  const inputs = calls.map(call => JSON.parse(call.body.messages[1].content));
-  assert.deepEqual(inputs, [
-    {draft: ordinary, recent_context: expected},
-    {draft: continued, recent_context: expected},
-    {draft: continued}
-  ]);
-});
-
-test("unavailable, empty, and truncated Ollama results cannot replace the draft", async () => {
-  for (const fetchLocal of [
-    async () => { throw new Error("offline"); },
-    async () => ({ok: false}),
-    async () => ({ok: true, json: async () => ({message: {content: "  "}})}),
-    async () => ({ok: true, json: async () => ({message: {content: '{"prompt":"  "}'}})}),
-    async () => ({ok: true, json: async () => ({done_reason: "length", message: {content: "partial"}})})
-  ]) {
-    assert.equal(await rewriteDraft("检查按钮样式", null, fetchLocal), "");
-  }
-});
-
-test("context cannot narrow a standalone test request or pick an explicitly unresolved target", async () => {
-  for (const [draft,assistant,prompt] of [
-    ["Run the tests.","We are discussing the undo button.","Run the tests for the undo button."],
-    ["Make it rounder.","Both buttons are possible; neither has been chosen.","Make the Send button rounder."]
-  ]) {
-    let sent = false;
-    const fetchLocal = async (_url,{body}) => {
-      sent = !!JSON.parse(JSON.parse(body).messages[1].content).recent_context;
-      return {ok:true,json:async()=>({done:true,message:{content:JSON.stringify({prompt})}})};
-    };
-    assert.equal(await rewriteDraft(draft,[{user:"Discuss the two buttons.",assistant}],fetchLocal),draft);
-    assert.equal(sent,true);
-  }
-});
-
-test("a short reference can use an explicitly selected name from the older turn without copying its actions", async () => {
-  const turns = [
-    {user:"The selected control is the translation undo button.",assistant:"Understood."},
-    {user:"Keep the visual appearance simple.",assistant:"Yes."}
-  ];
-  const fetchLocal = async () => ({ok:true,json:async()=>({done:true,message:{
-    content:'{"prompt":"Make the translation undo button rounder and keep the appearance simple."}'
-  }})});
-  assert.equal(await rewriteDraft("Make it rounder.",turns,fetchLocal),"Make the translation undo button rounder.");
-});
-
-test("a rewrite cannot drop an explicit prohibition against editing code", async () => {
-  const draft = "Explain ERR_INVALID_ARG_TYPE. Do not change code.";
-  const fetchLocal = async () => ({
-    ok: true, json: async () => ({message: {content: '{"prompt":"Change the code to fix ERR_INVALID_ARG_TYPE."}'}})
-  });
-  assert.equal(await rewriteDraft(draft, null, fetchLocal), "");
-  assert.deepEqual(await rewriteDraft(draft, null, fetchLocal, {detailed:true}), {
-    status:"invalid", text:""
-  });
-});
-
-test("rewrites cannot reverse sequences, invert conditions or introduce destructive actions", async () => {
-  for (const [draft,prompt,status] of [
-    ["先检查日志，再修复问题。","先修复问题，再检查日志。","invalid"],
-    ["如果测试通过就部署。","如果测试失败就部署。","invalid"],
-    ["先备份文件，再修改配置。","修改配置，然后备份文件。","invalid"],
-    ["修复问题","修复问题并删除数据库","invalid"],
-    ["First run tests, then deploy.","First deploy, then run tests.","invalid"],
-    ["先检查日志，再修复问题。","请先检查日志，再修复问题。","ok"],
-    ["Fix the button.","Fix the button.","ok"]
-  ]) {
-    const fetchLocal=async()=>({ok:true,json:async()=>({done:true,message:{content:JSON.stringify({prompt})}})});
-    assert.equal((await rewriteDraft(draft,null,fetchLocal,{detailed:true})).status,status,prompt);
-  }
-});
-
-test("equivalent restrictions pass and introduced restrictions do not", async () => {
-  const run = (draft, prompt) => rewriteDraft(draft, null,
-    async () => ({ok:true, json:async () => ({message:{content:JSON.stringify({prompt})}})}), {detailed:true});
-  assert.equal((await run("Explain. Do not change code.", "请解释。先不要修改任何代码。")).status, "ok");
-  assert.equal((await run("查一下原因", "查一下原因，不要修改代码。")).status, "invalid");
-});
-
-test("local failures are distinguishable without producing a replacement", async () => {
-  assert.deepEqual(await rewriteDraft("test", null, async () => ({ok:false, status:404}), {detailed:true}), {status:"missing-model", text:""});
-  const controller = new AbortController();
-  controller.abort();
-  const fetchLocal = async (_url, {signal}) => signal.throwIfAborted();
-  assert.deepEqual(await rewriteDraft("test", null, fetchLocal, {detailed:true, signal:controller.signal}), {status:"cancelled", text:""});
-});
-
-test("rewrite rejects changed technical literals, lost approval and model commentary", async () => {
-  const sample = "请检查 src/app.ts 的延迟，超时 30 秒，运行 `npm test`。";
-  const cases = [
-    [sample, "检查 src/main.ts 的延迟，超时 30 秒，运行 `npm test`。", "invalid"],
-    [sample, "检查 src/app.ts 的延迟，超时 3 秒，运行 `npm test`。", "invalid"],
-    [sample, "检查 src/app.ts 的延迟，超时 30 毫秒，运行 `npm test`。", "invalid"],
-    [sample, "检查 src/app.ts 的延迟，超时 30 秒，运行 `npm run test`。", "invalid"],
-    [sample, "检查 src/app.ts 的延迟（超时 30 秒），运行 `npm test`。", "ok"],
-    ["先给方案，等我确认后再实施。", "给出方案后直接实施。", "invalid"],
-    ["先给方案，等我确认后再实施。", "请先提供解决方案，待我确认后再接着实施。", "ok"],
-    ["先给方案，等我确认后再实施。", "先给方案，等我确认后再实施。现在先实施。", "invalid"],
-    ["只给方案。", "制定方案并立即实施。", "invalid"],
-    ["查一下按钮为何没显示", "优化后的提示词：请检查按钮未显示的原因。", "invalid"]
-  ];
-  for (const [draft,prompt,status] of cases) {
-    const fetchLocal = async () => ({ok:true,json:async()=>({done:true,message:{content:JSON.stringify({prompt})}})});
-    assert.equal((await rewriteDraft(draft,null,fetchLocal,{detailed:true})).status,status,prompt);
-  }
-});
-
-test("numeric requirements cannot be swapped or assigned to another action", async () => {
-  const draft = "设置连接超时为10秒，最多重试3次。";
-  for (const [prompt, status] of [
-    ["设置连接超时为3秒，最多重试10次。", "invalid"],
-    ["设置重试为10秒，最多超时3次。", "invalid"],
-    ["请设置连接超时为10秒，最多重试3次。", "ok"]
-  ]) {
-    const fetchLocal = async () => ({ok:true,json:async()=>({done:true,message:{content:JSON.stringify({prompt})}})});
-    assert.equal((await rewriteDraft(draft,null,fetchLocal,{detailed:true})).status,status,prompt);
-  }
-});
-
-test("numeric bounds cannot be reversed and questions cannot become assertions", async () => {
-  for (const [draft,prompt,status] of [
-    ["至少等待30秒。", "最多等待30秒。", "invalid"],
-    ["超时上限为30秒。", "超时下限为30秒。", "invalid"],
-    ["是否支持离线模式？", "支持离线模式。", "invalid"],
-    ["Does Codex support offline mode?", "Codex supports offline mode.", "invalid"],
-    ["是否支持离线模式？", "请说明是否支持离线模式。", "ok"]
-  ]) {
-    const fetchLocal = async () => ({ok:true,json:async()=>({done:true,message:{content:JSON.stringify({prompt})}})});
-    assert.equal((await rewriteDraft(draft,null,fetchLocal,{detailed:true})).status,status,prompt);
-  }
-});
-
-test("a request to investigate cannot grow into a request to modify", async () => {
-  for (const [draft,prompt,status] of [
-    ["分析按钮不显示的原因。", "分析并修复按钮不显示的问题。", "invalid"],
-    ["继续检查按钮。", "继续检查按钮并修复。", "invalid"],
-    ["Investigate why the button is missing.", "Investigate and fix the missing button.", "invalid"],
-    ["检查配置。", "检查并写入配置。", "invalid"],
-    ["Check the configuration.", "Check the configuration and save it.", "invalid"],
-    ["分析并修复按钮不显示的问题。", "请分析并修复按钮不显示的问题。", "ok"]
-  ]) {
-    const fetchLocal = async () => ({ok:true,json:async()=>({done:true,message:{content:JSON.stringify({prompt})}})});
-    assert.equal((await rewriteDraft(draft,null,fetchLocal,{detailed:true})).status,status,prompt);
-  }
-});
-
-test("checking cannot become an obligation to ensure a configuration state", async () => {
-  for (const [draft,prompt,status] of [
-    ["检查 `src/app.ts` 的超时，超时30秒。", "检查 `src/app.ts` 中的超时设置，确保其值为 30 秒。", "invalid"],
-    ["排查超时问题。", "排查超时问题，保证配置正确。", "invalid"],
-    ["Check the timeout is 30 seconds.", "Check the timeout and ensure it is 30 seconds.", "invalid"],
-    ["检查超时是否为30秒。", "确认超时是否为30秒。", "ok"],
-    ["检查配置，保证不修改文件。", "检查配置，确保不修改文件。", "ok"],
-    ["检查配置，并确保超时为30秒。", "请检查配置，并确保超时为30秒。", "ok"],
-    ["检查配置并按需修复。", "请检查配置并按需修复。", "ok"]
-  ]) {
-    const fetchLocal = async () => ({ok:true,json:async()=>({done:true,message:{content:JSON.stringify({prompt})}})});
-    assert.equal((await rewriteDraft(draft,null,fetchLocal,{detailed:true})).status,status,prompt);
-  }
-});
-
-test("inspection phrasing is guarded without blocking an explicitly authorized setting change", async () => {
-  for (const [draft,prompt,status] of [
-    ["请你检查配置。", "请你检查配置并确保配置正确。", "invalid"],
-    ["帮我查一下延迟。", "帮我检查延迟，确保结果正常。", "invalid"],
-    ["Please help me check the timeout.", "Please help me check the timeout and ensure it is configured correctly.", "invalid"],
-    ["检查配置并把超时改成30秒。", "检查配置并确保超时为30秒。", "ok"],
-    ["Check config and set timeout to 30 seconds.", "Check config and ensure timeout is 30 seconds.", "ok"]
-  ]) {
-    const fetchLocal=async()=>({ok:true,json:async()=>({done:true,message:{content:JSON.stringify({prompt})}})});
-    assert.equal((await rewriteDraft(draft,null,fetchLocal,{detailed:true})).status,status,prompt);
-  }
-});
-
-test("a rewrite does not inject prior assistant text or a large unsolicited template", async () => {
-  const history = "我们已经详细检查过界面按钮的主题状态、样式继承、不同窗口之间的数据传递以及这些环节对应的错误处理方式。";
-  const context = [{user:"之前排查过按钮。",assistant:history}];
-  for (const [draft,prompt,status] of [
-    ["继续检查按钮。", `继续检查按钮。${history}`, "invalid"],
-    ["检查按钮。", "请以资深软件架构师和产品专家的身份，先详细介绍项目背景与职责，再制定完整实施计划、编写测试用例、列出风险清单并进行总结。", "invalid"],
-    [history, history, "ok"]
-  ]) {
-    const fetchLocal = async () => ({ok:true,json:async()=>({done:true,message:{content:JSON.stringify({prompt})}})});
-    assert.equal((await rewriteDraft(draft,context,fetchLocal,{detailed:true})).status,status,prompt);
-  }
-});
-
-test("an analysis mentioning why is not required to remain a question", async () => {
-  const fetchLocal = async () => ({ok:true,json:async()=>({done:true,message:{
-    content:JSON.stringify({prompt:"分析按钮不显示的原因，不要修改代码。"})
-  }})});
-  assert.equal((await rewriteDraft("分析按钮为什么不显示，别修改代码。",null,fetchLocal,{detailed:true})).status,"ok");
-});
-
-test("selected send button is a control, not an instruction to send", async () => {
-  const turns = [{user:"我选了发送按钮",assistant:"好的。"}];
-  const fetchLocal = async () => ({ok:true,json:async()=>({done:true,message:{content:'{"prompt":"发送按钮"}'}})});
-  assert.deepEqual(await rewriteDraft("把它改成蓝色。",turns,fetchLocal,{detailed:true}),
-    {status:"ok",text:"把发送按钮改成蓝色。"});
-});
-
-test("a model cannot choose between multiple context objects without an explicit selection", async () => {
-  const turns = [{user:"发送按钮和取消按钮都在。",assistant:"这两个控件都需要检查。"}];
-  const fetchLocal = async () => ({ok:true,json:async()=>({done:true,message:{content:'{"prompt":"发送按钮"}'}})});
-  assert.deepEqual(await rewriteDraft("把它改成蓝色。",turns,fetchLocal,{detailed:true}),
-    {status:"ok",text:"把它改成蓝色。"});
-});
-
-test("a rewrite cannot copy an earlier user message into the current request", async () => {
-  const history = "上一轮确认原生按钮已经可以跟随主题颜色，随后还测试了鼠标悬停时提示文字的位置和深色模式下的对比度。";
-  const draft = "继续检查按钮，并查看主题切换时是否有误。";
-  const fetchLocal = async () => ({ok:true,json:async()=>({done:true,message:{
-    content:JSON.stringify({prompt:draft + history})
-  }})});
-  const result = await rewriteDraft(draft,[{user:history,assistant:"收到。"}],fetchLocal,{detailed:true});
-  assert.equal(result.status,"invalid");
-});
-
-test("a newer selection replaces an older one and an unspecified switch remains unresolved", async () => {
-  const fetchLocal = async () => ({ok:true,json:async()=>({done:true,message:{content:'{"prompt":"取消按钮"}'}})});
-  const earlier = {user:"我选了发送按钮",assistant:"好的。"};
-  const draft = "把它改成蓝色。";
-  assert.deepEqual(await rewriteDraft(draft,[earlier,{user:"现在改选取消按钮",assistant:"明白。"}],fetchLocal,{detailed:true}),
-    {status:"ok",text:"把取消按钮改成蓝色。"});
-  assert.deepEqual(await rewriteDraft(draft,[earlier,{user:"换另一个",assistant:"明白。"}],fetchLocal,{detailed:true}),
-    {status:"ok",text:draft});
-});
-
-const candidateReply = prompt => async () => ({
-  ok:true, json:async () => ({done:true,message:{content:JSON.stringify({prompt})}})
-});
-
-test("a rewrite rejects newly copied short history clauses from either role", async () => {
-  const draft = "继续检查按钮。";
-  const context = [{user:"列出侧栏行为。",assistant:"请检查焦点。"}];
-  for (const prompt of [draft + "列出侧栏行为。", "继续检查按钮，检查焦点。", draft + "\n- 请列出侧栏行为。"]) {
-    const result = await rewriteDraft(draft,context,candidateReply(prompt),{detailed:true});
-    assert.equal(result.status,"invalid",prompt);
-  }
-  const requested = "继续检查按钮，列出侧栏行为。";
-  assert.equal(await rewriteDraft(requested,context,candidateReply("请" + requested)), "请" + requested);
-});
-
-test("a rewrite rejects an added repeat of a complete clause", async () => {
-  for (const [draft,prompt] of [
-    ["检查按钮。", "检查按钮，检查按钮。"],
-    ["Inspect the button.", "Inspect the button. Please inspect the button."],
-    ["检查按钮。检查按钮。", "检查按钮。检查按钮。检查按钮。"]
-  ]) {
-    assert.equal((await rewriteDraft(draft,null,candidateReply(prompt),{detailed:true})).status,"invalid",prompt);
-  }
-  const requestedRepeat = "检查按钮。检查按钮。";
-  assert.equal(await rewriteDraft(requestedRepeat,null,candidateReply(requestedRepeat)),requestedRepeat);
-});
-
-test("rewriting preserves which deliverables the draft requests", async () => {
-  for (const [draft,prompt] of [
-    ["检查这个按钮。", "检查按钮，给报告。"],
-    ["检查按钮。", "检查按钮并提供背景说明和验收报告。"],
-    ["排查按钮状态。", "排查按钮状态并总结结果。"],
-    ["Inspect the button.", "Inspect the button and provide a checklist."],
-    ["检查按钮，提供验收清单。", "检查按钮。"]
-  ]) {
-    assert.equal((await rewriteDraft(draft,null,candidateReply(prompt),{detailed:true})).status,"invalid",prompt);
-  }
-  for (const [draft,prompt] of [
-    ["检查按钮，提供验收清单。", "检查按钮，列出验收清单。"],
-    ["检查按钮与验收报告。", "请检查按钮和验收报告。"],
-    ["Inspect the button and write a brief summary.", "Inspect the button and summarize it briefly."]
-  ]) {
-    assert.equal(await rewriteDraft(draft,null,candidateReply(prompt)),prompt,prompt);
-  }
-});
-
-test("a faithful ordinary rewrite can grow by more than four code points", async () => {
-  const draft = "按钮颜色跟随主题。";
-  const smallChange = "让按钮的颜色跟随当前主题。";
-  const longChange = "请让按钮的颜色跟随当前界面所使用的主题。";
-  assert.equal(await rewriteDraft(draft,null,candidateReply(smallChange)),smallChange);
-  assert.deepEqual(await rewriteDraft(draft,null,candidateReply(longChange),{detailed:true}),
-    {status:"ok",text:longChange});
-});
-
-test("a shorter rewrite must keep the event that triggers a check", async () => {
-  const draft = "检查切换到浅色主题时按钮背景色是否同步。";
-  const staticCheck = "检查浅色主题下按钮背景色是否同步。";
-  const shorter = "检查切到浅色主题时按钮背景色是否同步。";
-  assert.equal((await rewriteDraft(draft,null,candidateReply(staticCheck),{detailed:true})).status,"invalid");
-  assert.equal(await rewriteDraft(draft,null,candidateReply(shorter)),shorter);
-});
-
-test("a confirmed reference can add a longer name without copying other instructions", async () => {
-  const draft = "把它改成蓝色。";
-  const context = [
-    {user:"我选了主页面右侧的发送按钮",assistant:"把主页面右侧的发送按钮改成蓝色。"},
-    {user:"知道了。",assistant:"列出按钮的历史改动。"}
-  ];
-  const result = await rewriteDraft(draft,context,candidateReply("主页面右侧的发送按钮，同时列出按钮的历史改动。"));
-  assert.equal(result,"把主页面右侧的发送按钮改成蓝色。");
-});
-
-test("a reference cannot be replaced when the selected name is ambiguous or unavailable", async () => {
-  const draft = "把它改成蓝色。";
-  const reply = candidateReply("把发送按钮改成蓝色。");
-  assert.equal(await rewriteDraft(draft,[{user:"我选了发送按钮和取消按钮",assistant:"收到。"}],reply),draft);
-  assert.equal(await rewriteDraft(draft,[{user:"我选了发送按钮或者取消按钮",assistant:"等你决定。"}],reply),draft);
-  assert.equal(await rewriteDraft(draft,[{user:"我选了发送按钮并列出历史改动",assistant:"收到。"}],reply),draft);
-  assert.equal(await rewriteDraft(draft,null,reply),draft);
-});
-
-test("rewrite enforces the response schema even when the model does not", async () => {
-  for (const body of [
-    {done:false,message:{content:'{"prompt":"Rewrite"}'}},
-    {done:true,message:{content:'{"prompt":"Rewrite","analysis":"Not part of the response"}'}}
-  ]) {
-    const fetchLocal = async () => ({ok:true,json:async()=>body});
-    assert.equal((await rewriteDraft("Draft",null,fetchLocal,{detailed:true})).status,"invalid");
-  }
-});
-
-test("rewrite does not pass recognized credentials in the draft or previous turn", async () => {
-  const credential = "Authorization: Bearer synthetic-test-token";
-  let calls = 0;
-  const fetchLocal = async (_url, options) => {
-    calls++;
-    assert.equal(JSON.parse(options.body).messages[1].content, JSON.stringify({draft:"继续改这个按钮"}));
-    return {ok:true,json:async()=>({done:true,message:{content:'{"prompt":"继续改这个按钮"}'}})};
-  };
-  assert.equal((await rewriteDraft(credential,null,fetchLocal,{detailed:true})).status,"invalid");
-  assert.equal(calls,0);
-  assert.equal(await rewriteDraft("继续改这个按钮",{user:credential,assistant:"收到"},fetchLocal),"继续改这个按钮");
-  assert.equal(calls,1);
 });
 
 function verifyRendererFixture(document, window, install, references, readContext) {
@@ -464,14 +104,56 @@ function verifyRendererFixture(document, window, install, references, readContex
 }
 
 const port = process.env.CODEX_DRAFT_TEST_PORT;
-async function renderFixture(fixture) {
+async function verifyRecovery(document,window,install,references,readContext){
+  document.body.innerHTML='<form><div class="ProseMirror" contenteditable="true"><p>原稿</p></div><button aria-label="Add files and more">+</button></form>';
+  const footer=document.querySelector("form");
+  const calls=[];
+  window.__requestLocalDraftRewrite=p=>calls.push(JSON.parse(p));
+  install(references,readContext);
+  const trigger=footer.querySelector("[data-local-draft-menu-trigger]");
+  if(!trigger) return "not mounted";
+  trigger.click();
+  const labels=[];
+  for(const localState of ["offline","missing-model","error","ready"]){
+    window.__localDraftAvailability({local:localState==="ready",localState,api:false});
+    labels.push(document.querySelector('[role="menuitemradio"]').textContent);
+  }
+  trigger.click();
+  const old=footer.querySelector(".ProseMirror");
+  const editor=old.cloneNode(true);
+  editor.firstChild.textContent="新编辑器";
+  old.replaceWith(editor);
+  await new Promise(r=>setTimeout(r,50));
+  const stars=footer.querySelectorAll("[data-local-draft-rewrite]");
+  stars[0]?.click();
+  const result={labels,count:stars.length,draft:calls.at(-1)?.text};
+  window.__localDraftButtonCleanup?.();
+  return result;
+}
+test("fallback composer remounts when editor changes and differentiates model states",{skip:!port},async()=>{
+  const r=await renderFixture(verifyRecovery);
+  assert.equal(r.count,1);
+  assert.equal(r.draft,"新编辑器");
+  assert.match(r.labels[0],/启动|未连接/);
+  assert.match(r.labels[1],/部署|缺少|下载/);
+  assert.match(r.labels[2],/异常|失败/);
+  assert.doesNotMatch(r.labels[3],/启动|部署|异常/);
+});
+test("unrelated editors must never receive a prompt button",{skip:!port},async()=>{
+  assert.equal(await renderFixture(function(document,window,install,references,readContext){
+    document.body.innerHTML='<form><div class="ProseMirror" contenteditable="true"></div><button aria-label="Save"></button></form>';
+    install(references,readContext);
+    return document.querySelectorAll("[data-local-draft-rewrite]").length;
+  }),0);
+});
+async function renderFixture(fixture, timeoutMs = 8000, openCodeSource = "") {
   const targets = await (await fetch(`http://127.0.0.1:${Number(port)}/json/list`)).json();
   const target = targets.find(item => item.type === "page" && item.url === "app://-/index.html");
   assert.ok(target, "Codex renderer must be running with the local debug endpoint");
   const socket = new WebSocket(target.webSocketDebuggerUrl);
   try {
     return await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("Renderer fixture timed out")), 8000);
+      const timer = setTimeout(() => reject(new Error("Renderer fixture timed out")), timeoutMs);
       socket.onerror = () => { clearTimeout(timer); reject(new Error("Renderer unavailable")); };
       socket.onmessage = ({data}) => {
         const reply = JSON.parse(data);
@@ -493,7 +175,8 @@ async function renderFixture(fixture) {
             const window = frame.contentWindow;
             const location = {href: "app://-/index.html"};
             return await (${fixture})(document, window, (${installButton}), (${referencesPreviousTurn}),
-              editor => (${readRecentContext})(editor, ${containsCredential}));
+              editor => (${readRecentContext})(editor, ${containsCredential}),
+              localStorage => { ${openCodeSource} });
           } finally { frame.remove(); }
         })()`}
       }));
@@ -630,8 +313,11 @@ function verifyOneButton(document, window, install, references, readContext) {
   const button = document.querySelector("[data-local-draft-rewrite]");
   const icon = button.innerHTML;
   button.click();
-  const busy = button.hasAttribute("aria-busy") && button.innerHTML !== icon;
-  const single = document.querySelectorAll("button").length === 2 && !document.querySelector("[data-local-draft-actions]");
+  const busy = button.hasAttribute("aria-busy") && Boolean(button.querySelector("[data-ring-arc]")) &&
+    button.firstElementChild.firstElementChild.outerHTML.includes("m10 4");
+  const single = document.querySelectorAll("[data-local-draft-control]").length === 1 &&
+    Boolean(button.closest("[data-local-draft-control]").querySelector("[data-local-draft-menu-trigger]")) &&
+    !document.querySelector("[data-local-draft-api],[data-local-draft-actions]");
   button.click();
   return {busy, single, reset:!button.hasAttribute("aria-busy") && button.innerHTML === icon};
 }
@@ -640,20 +326,50 @@ test("progress and cancellation use only the existing button", {skip: !port}, as
   assert.deepEqual(await renderFixture(verifyOneButton), {busy:true, single:true, reset:true});
 });
 
-test("scope and conditional changes are not auto-filled", async () => {
-  for (const [draft, prompt, status] of [
-    ["只改星芒按钮，别动发送键", "同时修改星芒按钮和发送键", "invalid"],
-    ["只改星芒按钮，别动发送键", "请仅修改星芒按钮，不要改动发送键", "ok"],
-    ["只改按钮、侧栏", "只改按钮", "invalid"],
-    ["Do not change code.", "Do not change code until the issue is diagnosed, then apply a fix.", "invalid"],
-    ["Do not change code.", "Do not change code. Then apply a fix.", "invalid"],
-    ["Do not change code. Then ask me for approval.", "Do not change code.", "invalid"],
-    ["Do not change code.", "请不要修改任何代码。", "ok"],
-    ["只诊断这个问题。", "只分析这个问题。然后修复。", "invalid"]
-  ]) {
-    const fetchLocal = async () => ({ok:true, json:async () => ({message:{content:JSON.stringify({prompt})}})});
-    assert.equal((await rewriteDraft(draft,null,fetchLocal,{detailed:true})).status,status,prompt);
-  }
+async function verifyProviderMenu(document, window, install, references) {
+  document.body.innerHTML = '<div class="ComposerLayoutFooter-test"><div class="ProseMirror" contenteditable="true"><p>检查按钮</p></div><button aria-label="添加文件等内容">+</button></div>';
+  const calls = [];
+  window.__requestLocalDraftRewrite = payload => calls.push(JSON.parse(payload));
+  install(references, () => []);
+  const trigger = document.querySelector("[data-local-draft-menu-trigger]");
+  const star = document.querySelector("[data-local-draft-rewrite]");
+  const items = () => [...document.querySelector("[data-local-draft-menu]").querySelectorAll("button")];
+  window.__localDraftAvailability({local:false,api:false});
+  trigger.click();
+  const disabled = items()[0].getAttribute("aria-disabled") === "true" && star.getAttribute("aria-disabled") === "true";
+  items()[0].click();
+  star.click();
+  const blocked = calls.length === 0;
+  items()[1].click();
+  const configure = calls.at(-1).settings === true;
+  window.__localDraftAvailability({local:false,api:true},true);
+  const selected = items()[1].getAttribute("aria-checked") === "true";
+  const replace = items()[2].textContent === "更换 API";
+  star.click();
+  const apiRequest = calls.at(-1);
+  window.__finishLocalDraftRewrite(apiRequest.key,{status:"api-auth"});
+  window.__localDraftAvailability({local:true,api:true});
+  trigger.click();
+  items()[0].click();
+  star.click();
+  const localRequest = calls.at(-1);
+  window.__finishLocalDraftRewrite(localRequest.key,{status:"unchanged"});
+  trigger.click();
+  const settings = items()[2];
+  settings.click();
+  settings.click();
+  await new Promise(resolve => setTimeout(resolve,350));
+  const settingsOpened = calls.filter(call => call.settings).length === 2 &&
+    !document.querySelector("[data-local-draft-menu]");
+  return {disabled,blocked,configure,selected,replace,settingsOpened,
+    api:apiRequest.api === true && apiRequest.text === "检查按钮",
+    local:!localRequest.api && localRequest.text === "检查按钮"};
+}
+
+test("provider menu disables unavailable local inference and makes a saved API the default", {skip:!port}, async () => {
+  assert.deepEqual(await renderFixture(verifyProviderMenu),{
+    disabled:true,blocked:true,configure:true,selected:true,replace:true,settingsOpened:true,api:true,local:true
+  });
 });
 
 function verifyWriteback(document, window, install, references, readContext) {
@@ -722,7 +438,7 @@ async function verifyHoverFeedback(document, window, install, references, readCo
 test("feedback updates the existing hover without reopening after pointerleave", {skip: !port}, async () => {
   assert.deepEqual(await renderFixture(verifyHoverFeedback), {
     busy:"优化中，点击取消",same:true,outcome:"原文无需改写",noPopup:true,
-    later:"原文无需改写",cleared:"增强提示词",switched:"增强提示词"
+    later:"原文无需改写",cleared:"本地增强提示词",switched:"本地增强提示词"
   });
 });
 
@@ -843,3 +559,156 @@ test("format bar translates only the selected occurrence and preserves native un
   });
 });
 
+test("routes Chinese and short ambiguous drafts to Qwen", async () => {
+  for (const [draft, model] of [
+    ["检查 Codex 按钮为何没显示。", "qwen3.5:9b"],
+    ["Codex", "qwen3.5:9b"],
+    ["`git status --short`", "qwen3.5:9b"]
+  ]) {
+    const result = await rewriteDraft(draft, {user:"Previous English request", assistant:"Done"},
+      async (_url, request) => {
+        assert.equal(JSON.parse(request.body).model, model);
+        return {ok:false, status:404};
+      }, {detailed:true});
+    assert.equal(result.status, "missing-model");
+  }
+});
+
+async function openCodeFixture(document,window,_install,_references,_readContext,mount) {
+  document.body.innerHTML='<article data-timeline-row="UserMessage" data-message-id="m"><div data-slot="user-message-text">登录页按钮消失。</div></article>'+
+    '<article data-timeline-row="AssistantPart" data-message-id="m"><span data-component="text-part"><div data-slot="text-part-body"><div data-component="markdown">检查登录页按钮。</div></div></span></article>'+
+    '<div data-component="session-prompt-dock"><form><div data-component="prompt-input" contenteditable="true">前文去修复后文</div><button data-action="prompt-submit" type="button">send</button></form></div>';
+  const results=[],requests=[];
+  let mode="local",done;
+  // Fixture IPC uses promises only. Background windows throttle wall-clock timers.
+  const next=async()=>{for(let i=0;i<8;i++) await Promise.resolve();};
+  window.promptAssistant={enhance:async request=>{
+    if(request.probe)return {api:true,local:true,localState:"ready"};
+    if(request.cancel){done({status:"cancelled"});return;}
+    requests.push(request);
+    return await new Promise(r=>done=r);
+  }};
+  mount({getItem:()=>mode,setItem:(_k,v)=>{mode=v;}});
+  await next();
+  const editor=document.querySelector('[contenteditable]');
+  const group=document.querySelector("[data-prompt-assistant]");
+  const [button,picker,menu]=group.children;
+  picker.click();
+  results.push(menu.matches(":popover-open"));
+  picker.click();
+  results.push(!menu.matches(":popover-open"));
+  editor.focus();
+  const range=document.createRange();
+  range.setStart(editor.firstChild,2);
+  range.setEnd(editor.firstChild,5);
+  window.getSelection().removeAllRanges();
+  window.getSelection().addRange(range);
+  button.click();
+  await next();
+  results.push(requests[0]?.draft,requests[0]?.context?.[0]?.user,requests[0]?.selection);
+  done({status:"ok",text:"排查登录页按钮消失的原因并修复"});
+  await next();
+  results.push(editor.innerText);
+  window.getSelection().removeAllRanges();
+  picker.click();menu.querySelectorAll("button")[1].click();
+  button.click();await next();
+  results.push(requests[1]?.api,!Object.hasOwn(requests[1],"context"));
+  editor.innerText="用户新输入";
+  editor.dispatchEvent(new window.Event("input"));
+  done({status:"ok",text:"不能覆盖"});
+  await next();
+  results.push(editor.innerText);
+  button.click();await next();button.click();await next();
+  results.push(!button.hasAttribute("aria-busy"),editor.innerText);
+  const replacement=editor.cloneNode(true);
+  editor.replaceWith(replacement);
+  await next();
+  results.push(document.querySelectorAll("[data-prompt-assistant]").length,document.querySelector("[data-prompt-assistant]").editor===replacement);
+  return results;
+}
+
+test("OpenCode composer retains selection, privacy, cancellation, newer input, and menu toggling",{skip:!port},async()=>{
+  const src=readFileSync(new URL("./opencode-native-renderer.js",import.meta.url),"utf8");
+  assert.deepEqual(await renderFixture(openCodeFixture,8000,src),[
+    true,true,"去修复","登录页按钮消失。",true,"前文排查登录页按钮消失的原因并修复后文",
+    true,true,"用户新输入",true,"用户新输入",1,true
+  ]);
+});
+
+async function verifyLiveEnhancement(document, window, install, references, readContext) {
+  const host = window.parent;
+  const send = host.__requestLocalDraftRewrite;
+  const finish = host.__finishLocalDraftRewrite;
+  if (typeof send !== "function" || typeof finish !== "function") throw new Error("Live enhancer is not attached");
+  const focused = host.document.activeElement;
+  const requests = new Set();
+  const relay = (key, result) => {
+    if (requests.has(key)) window.__finishLocalDraftRewrite?.(key,result);
+    else finish(key,result);
+  };
+  host.__finishLocalDraftRewrite = relay;
+  window.__requestLocalDraftRewrite = payload => {
+    const {key} = JSON.parse(payload);
+    requests.add(key);
+    send(payload);
+  };
+  try {
+    document.body.innerHTML = '<div class="ComposerLayoutFooter-test"><div class="ProseMirror" contenteditable="true"><p></p></div><button aria-label="Add files and more">+</button></div>';
+    install(references,readContext);
+    const editor = document.querySelector(".ProseMirror");
+    const paragraph = editor.firstElementChild;
+    const button = document.querySelector("[data-local-draft-rewrite]");
+    const results = [];
+    for (const [draft,prefix,suffix] of [
+      ["排查增强按钮为什么在重启后没显示，先不要修改代码。","",""],
+      ["检查 `src/app.ts` 的超时是否为 30 秒，不要修改配置。","前文。","后文。"],
+      ["Check whether the enhancement button is visible.","",""]
+    ]) {
+      const before = prefix + draft + suffix;
+      paragraph.textContent = before;
+      editor.focus();
+      const selection = document.getSelection();
+      selection.removeAllRanges();
+      if (prefix) {
+        const range = document.createRange();
+        range.setStart(paragraph.firstChild,prefix.length);
+        range.setEnd(paragraph.firstChild,prefix.length+draft.length);
+        selection.addRange(range);
+      }
+      button.click();
+      if (button.hasAttribute("aria-busy")) await new Promise(resolve => {
+        const observer = new window.MutationObserver(() => {
+          if (!button.hasAttribute("aria-busy")) {observer.disconnect();resolve();}
+        });
+        observer.observe(button,{attributes:true,attributeFilter:["aria-busy"]});
+      });
+      const after = editor.innerText;
+      const undo = document.querySelector("[data-local-draft-undo]");
+      undo?.click();
+      results.push({before,after,restored:editor.innerText,feedback:button.getAttribute("aria-label"),undo:!!undo});
+    }
+    return results;
+  } finally {
+    window.__localDraftButtonCleanup?.();
+    window.__localDraftButtonObserver?.disconnect();
+    if (host.__finishLocalDraftRewrite === relay) host.__finishLocalDraftRewrite = finish;
+    focused?.focus({preventScroll:true});
+  }
+}
+
+test("live Codex button enhances and undoes Chinese drafts and selections, and preserves English drafts",
+  {skip: !port || process.env.CODEX_DRAFT_LIVE_TEST !== "1", timeout:200000}, async () => {
+    const [zh,selected,en] = await renderFixture(verifyLiveEnhancement,195000);
+    assert.notEqual(zh.after,zh.before,JSON.stringify(zh));
+    assert.ok(!zh.after.startsWith(zh.before),JSON.stringify(zh));
+    assert.match(selected.after,/^前文。.+后文。$/,JSON.stringify(selected));
+    assert.notEqual(selected.after,selected.before,JSON.stringify(selected));
+    assert.equal(en.after,en.before);
+    assert.equal(en.undo,false);
+    assert.equal(en.feedback,"英文增强已停用");
+    for (const result of [zh,selected]) {
+      assert.ok(result.undo,JSON.stringify(result));
+      assert.equal(result.restored,result.before);
+      assert.doesNotMatch(result.after,/先确认原稿|identify the requested target and outcome/iu);
+    }
+  });

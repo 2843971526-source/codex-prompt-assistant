@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 try {
   $app = Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1
   if (-not $app) { throw '未找到官方 Codex 桌面版。' }
@@ -29,4 +29,3 @@ public static class CodexActivator {
 '@
   [CodexActivator]::Launch("$($app.PackageFamilyName)!App", "--remote-debugging-address=127.0.0.1 --remote-debugging-port=$port")
 } catch { Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show($_.Exception.Message,'Codex Prompt Assistant') | Out-Null; exit 1 }
-
