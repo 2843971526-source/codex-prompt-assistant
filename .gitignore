@@ -4,6 +4,11 @@ inline-install.json
 .env
 .env.*
 runtime/node.exe
+runtime/engine/
+runtime/cuda/
+local-model.json
+*.gguf
+*.part
 *.bak
 *.asar
 *.zip

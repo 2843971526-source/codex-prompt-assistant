@@ -1,8 +1,9 @@
 import {spawn} from "node:child_process";
 import {fileURLToPath} from "node:url";
-import {rewriteDraft,probeLocalModel,containsCredential} from "./codex-draft-rewrite.mjs";
+import {createLocal} from "./local-engine.mjs";
+import {rewriteDraft,containsCredential} from "./codex-draft-rewrite.mjs";
 
-export function register(ipcMain) {
+export function register(ipcMain,local=createLocal()) {
   const jobs = new Map();
   const env=Object.fromEntries(Object.entries(process.env).filter(([name])=>name.toLowerCase()!=="psmodulepath"));
   const path=fileURLToPath(new URL("./api-settings.ps1",import.meta.url));
@@ -30,7 +31,7 @@ export function register(ipcMain) {
     if (!event.senderFrame?.url.startsWith("oc://renderer/") ||
         event.senderFrame !== event.sender.mainFrame) return {status:"invalid"};
     if (input?.probe === true) {
-      const [api,localState]=await Promise.all([readProfile().then(Boolean,()=>false),probeLocalModel()]);
+      const [api,localState]=await Promise.all([readProfile().then(Boolean,()=>false),local.status().then(s=>s.localState,()=>"error")]);
       return {api,local:localState==="ready",localState};
     }
     const key=event.sender.id;
@@ -48,9 +49,10 @@ export function register(ipcMain) {
         const reply=await settings("Request",options.signal,{endpoint:url,model:api.model,body:options.body});
         return {ok:reply.status>=200 && reply.status<300,status:reply.status,json:async()=>JSON.parse(reply.body)};
       } : fetch;
-      return await rewriteDraft(input.draft,api ? null : input.context,transport,{
+      const rewrite=send=>rewriteDraft(input.draft,api ? null : input.context,send,{
         api:api ? {...api,key:"managed-by-windows"} : undefined,detailed:true,selection:input.selection===true,signal:controller.signal
       });
+      return api ? await rewrite(transport) : await local.run(rewrite,controller.signal);
     } catch {
       return {status:controller.signal.aborted ? "cancelled" : "api-error"};
     } finally {

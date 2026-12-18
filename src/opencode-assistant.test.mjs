@@ -10,7 +10,7 @@ import {fileURLToPath} from "node:url";
 
 test("OpenCode uses selected local context and never passes sensitive drafts",async t=>{
   let request, handler;
-  register({handle:(_,fn)=>handler=fn});
+  register({handle:(_,fn)=>handler=fn},{run:task=>task(fetch)});
   const sender=new EventEmitter();
   sender.id=3;sender.mainFrame={url:"oc://renderer/index.html"};
   const event={sender,senderFrame:sender.mainFrame};

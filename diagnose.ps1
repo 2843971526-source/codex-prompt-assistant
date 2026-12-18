@@ -1,6 +1,6 @@
 ﻿param([switch]$Quiet)
 $ErrorActionPreference='Continue'
-Write-Host 'Codex Prompt Assistant 0.2.0'
+Write-Host 'Codex Prompt Assistant 0.4.0'
 $app=Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1
 if ($app){Write-Host "Codex $($app.Version)"}else{Write-Host '未找到官方 Codex 桌面版。'}
 $running=@(Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" | Where-Object {
@@ -23,10 +23,23 @@ foreach($script in 'watch','button'){
 if ($port -and (Test-Path -LiteralPath $node)) {
   & $node (Join-Path $PSScriptRoot 'src\codex-draft-button.mjs') $port --diagnose
 }
+if(Test-Path -LiteralPath (Join-Path $installed 'src\local-engine.mjs')){
+  try {
+    $report=& $installedNode (Join-Path $installed 'src\local-engine.mjs') --status | ConvertFrom-Json
+    if(!$report.native.device){Write-Host '内置引擎不可用，请检查安装包。'}
+    else{
+      Write-Host "设备 $($report.native.device)  后端 $($report.native.backend)  推荐 $($report.native.preferred)"
+      Write-Host "本地选择 $($report.native.selected)  状态 $($report.localState)"
+      foreach($m in $report.native.items){if($m.source){Write-Host "$($m.id)  $($m.source)"}}
+      if($report.localState -ne 'ready'){Write-Host '请在月牙菜单的本地模型中下载或选择已就绪的模型。'}
+    }
+  }catch{Write-Host '内置引擎检查失败，请重新安装。'}
+}else{
 try {
   $response=Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/tags' -TimeoutSec 3 -MaximumRedirection 0 -ErrorAction Stop
   if (!$response.PSObject.Properties['models']) {Write-Host 'Ollama 响应异常，请检查服务。'}
   elseif ($response.models.name -contains 'qwen3.5:9b'){Write-Host '本地增强已就绪，qwen3.5:9b 可用。'}
   else {Write-Host 'Ollama 已启动，缺少模型。请运行 ollama pull qwen3.5:9b'}
 } catch {Write-Host '无法连接 Ollama。请先启动 Ollama，已下载的模型无需重复安装。https://ollama.com/download/windows'}
+}
 if (!$Quiet){[void](Read-Host '按回车关闭')}

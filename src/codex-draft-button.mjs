@@ -1,5 +1,6 @@
 import {containsCredential, probeLocalModel, readRecentContext, referencesPreviousTurn, rewriteDraft, translateDraft} from "./codex-draft-rewrite.mjs";
 import {execFile, spawn} from "node:child_process";
+import {createLocal} from "./local-engine.mjs";
 import {promisify} from "node:util";
 import {fileURLToPath} from "node:url";
 
@@ -25,7 +26,7 @@ export function installButton(_referencesPreviousTurn, readRecentContext, checkA
   let mode = checkAvailability ? window.localStorage.getItem(modeKey) : null;
   let availability = {};
   const useApi = () => mode === "api" || (mode !== "local" && availability.api === true);
-  const localHint = () => ({
+  const localHint = () => availability.native?.device ? "打开月牙 → 本地模型，下载或切换模型" : ({
     offline:"请启动 Ollama，然后重新打开增强方式",
     error:"Ollama 服务异常，请检查连接",
     "missing-model":"请部署本地模型：ollama pull qwen3.5:9b"
@@ -49,6 +50,12 @@ export function installButton(_referencesPreviousTurn, readRecentContext, checkA
     availability = status;
     if (saved) setMode("api");
     else updateAvailability();
+  };
+  window.__localDraftModels = native => {
+    if(!availability.native)return;
+    const ready=native.selected==="ollama"?availability.native.ollama:!!native.device&&native.items.some(m=>m.id===native.selected&&m.source);
+    availability={...availability,native:{...native,ollama:availability.native.ollama},local:ready,localState:ready?"ready":"missing-model"};
+    updateAvailability();
   };
   const feedback = new WeakMap();
   const ring = '<svg aria-hidden="true" width="100%" height="100%" viewBox="0 0 24 24" fill="none" style="position:absolute;inset:0;pointer-events:none"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-opacity=".2" stroke-width="1.4"/><path data-ring-arc d="M12 2a10 10 0 0 1 10 10" stroke="currentColor" stroke-opacity=".78" stroke-width="1.5" stroke-linecap="round"/></svg>';
@@ -188,7 +195,7 @@ export function installButton(_referencesPreviousTurn, readRecentContext, checkA
     }
     const {status, text: candidate} = typeof result === "object" && result ? result : {status: result ? "ok" : "invalid", text: result};
     if (status !== "ok") {
-      const message = {offline:"请启动 Ollama", "missing-model":"缺少 qwen3.5:9b", "unsupported-language":"英文增强已停用", timeout:"Ollama 响应超时", "service-error":"Ollama 服务异常", busy:"仍在处理上一条，请稍后重试", cancelled:"已取消", sensitive:"检测到敏感信息，未发送", "low-value":"没有实质改进，已保留原文"}[status] || "优化失败";
+      const message = {offline:"请启动 Ollama", "missing-model":"请打开月牙，选择本地模型", "unsupported-language":"英文增强已停用", timeout:"本地模型响应超时", "native-error":"内置模型启动或生成失败，请检查显存或切换模型", "model-digest":"模型校验失败，未启动", "engine-error":"引擎校验失败，请重新安装", "service-error":"本地服务异常", busy:"仍在处理上一条，请稍后重试", cancelled:"已取消", sensitive:"检测到敏感信息，未发送", "low-value":"没有实质改进，已保留原文"}[status] || "优化失败";
       const apiMessage = {"api-config":"请配置 API 地址、模型和密钥","api-auth":"服务商未接受 API 凭据（401）","api-forbidden":"服务商拒绝访问，请检查模型和账号权限（403）","api-rate-limit":"API 请求受限","api-error":"API 请求失败",timeout:"API 增强超时，已保留原文"}[status];
       return flash(editor, button, status === "invalid" ? (request.translate ? "译文校验未通过，已保留原文" : "增强结果校验未通过，已保留原文") : request.api && apiMessage || message, 5000);
     }
@@ -445,6 +452,96 @@ export function installButton(_referencesPreviousTurn, readRecentContext, checkA
     });
     panel.append(settings);
     items.push(settings);
+    const manager=document.createElement("button");
+    manager.type="button";
+    manager.dataset.localModels="";
+    manager.setAttribute("role","menuitem");
+    manager.setAttribute("aria-expanded","false");
+    const details=document.createElement("div");
+    details.setAttribute("role","group");
+    details.setAttribute("aria-label","本地模型");
+    details.hidden=true;
+    details.style.cssText="padding-top:3px;border-top:1px solid var(--color-border,GrayText);margin-top:2px";
+    const rowStyle="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 9px;border-radius:5px;text-align:left;color:inherit;width:100%;font:500 12px/1.4 system-ui,'Microsoft YaHei UI',sans-serif";
+    manager.style.cssText=rowStyle;
+    const hint=document.createElement("div"),note=document.createElement("div");
+    for(const text of [hint,note])text.style.cssText="font:11px/1.45 system-ui;opacity:.78;padding:4px 9px;overflow-wrap:anywhere";
+    note.setAttribute("role","status");
+    details.append(hint);
+    const command=(action,id)=>window.__requestLocalDraftRewrite?.(JSON.stringify({modelAction:{action,id}}));
+    const rows=["9b","4b","ollama","release"].map(id=>{
+      const row=document.createElement("button");
+      row.type="button";row.dataset.localModel=id;
+      row.setAttribute("role","menuitem");
+      row.style.cssText=rowStyle;
+      const name=document.createElement("span"),value=document.createElement("span");
+      name.textContent=id==="release"?"释放显存":id==="ollama"?"Ollama · 9B":"Qwen3.5 "+id.toUpperCase();
+      value.style.cssText="font-size:11px;white-space:nowrap";
+      row.append(name,value);
+      row.addEventListener("click",()=>{
+        if(row.disabled)return;
+        if(id==="release")return command("release");
+        const n=availability.native;
+        const found=n.items.find(m=>m.id===id);
+        const action=n.progress?.id===id?"pause":found&&!found.source?"download":"use";
+        command(action,id);
+      });
+      details.append(row);
+      return row;
+    });
+    const meter=document.createElement("progress");
+    meter.max=100;
+    meter.style.cssText="width:calc(100% - 18px);height:4px;margin:0 9px;accent-color:var(--color-accent,Highlight)";
+    meter.setAttribute("aria-label","模型下载进度");
+    details.append(meter,note);
+    panel.append(manager,details);
+    items.push(manager,...rows);
+    for(const row of [settings,manager,...rows]){
+      row.addEventListener("pointerenter",()=>{if(!row.disabled)row.style.background="color-mix(in srgb,currentColor 8%, transparent)"});
+      row.addEventListener("pointerleave",()=>row.style.background="");
+    }
+    manager.addEventListener("click",()=>{
+      details.hidden=!details.hidden;
+      manager.setAttribute("aria-expanded",String(!details.hidden));
+      renderModels();
+    });
+    function renderModels(){
+      const n=availability.native;
+      manager.hidden=!n;
+      manager.style.display=n?"flex":"none";
+      if(!n){details.hidden=true;return}
+      const current=n.selected==="ollama"?(n.ollama?"Ollama":"未就绪"):n.selected.toUpperCase();
+      manager.textContent="本地模型　"+(n.progress?"下载中":current)+(details.hidden?"　›":"　⌄");
+      manager.setAttribute("aria-label","管理本地模型");
+      panel.style.width="246px";
+      panel.style.maxWidth="calc(100vw - 8px)";
+      panel.style.boxSizing="border-box";
+      panel.style.left=Math.max(4,Math.min(rect.left,window.innerWidth-250))+"px";
+      const above=rect.top>=Math.min(312,window.innerHeight/2)||rect.top>window.innerHeight-rect.bottom;
+      panel.style.maxHeight=Math.max(90,(above?rect.top:window.innerHeight-rect.bottom)-10)+"px";
+      panel.style.overflowY="auto";
+      panel.style.bottom=above?Math.max(4,window.innerHeight-rect.top+4)+"px":"auto";
+      panel.style.top=above?"auto":rect.bottom+4+"px";
+      hint.textContent=n.device?(n.device.replace(/^NVIDIA GeForce /,"").replace(/ Laptop GPU$/,"")+" · 推荐 "+n.preferred.toUpperCase()):"内置引擎不可用，请检查安装包";
+      meter.hidden=!n.progress;
+      for(const row of rows){
+        const id=row.dataset.localModel,m=n.items.find(item=>item.id===id);
+        const downloading=n.progress?.id===id;
+        const selected=id===n.selected;
+        const percent=downloading?Math.floor(100*n.progress.received/m.size):0;
+        if(downloading)meter.value=percent;
+        const hidden=id==="release"?!n.loaded:id==="ollama"&&!n.ollama;
+        row.hidden=hidden;row.style.display=hidden?"none":"flex";
+        row.disabled=!!n.busy||!!(id==="ollama"?!n.ollama:id!=="release"&&(!n.device||(!m?.source&&n.progress&&!downloading)||n.progress?.id===id&&n.progress.checking));
+        row.style.opacity=row.disabled?".5":"1";
+        row.lastElementChild.textContent=id==="release"?"停止推理":downloading?(n.progress.checking?"校验中":percent+"% · 暂停"):
+          id==="ollama"&&!n.ollama?"未启动":m&&!m.source?(m.partial?"继续下载":"下载 "+(m.size/1073741824).toFixed(1)+" GiB"):
+          (selected?"✓ ":"")+(m?.source==="existing"?"复用已有":selected?"使用中":"切换");
+        row.lastElementChild.style.color=selected||downloading?"var(--color-accent,Highlight)":"inherit";
+        row.title=m?.source==="existing"?"直接读取已有权重，无需启动 Ollama":m&&!m.source?"从 Ollama 官方仓库下载并校验 GGUF 文件":"";
+      }
+      note.textContent=n.warning||(n.progress?"关闭菜单后继续下载":n.loaded?"空闲 30 秒后自动释放显存":"本地推理按需启动");
+    }
     function refresh() {
       paint(false);
       items[0].style.color = useApi() ? "white" : "#20232a";
@@ -460,14 +557,17 @@ export function installButton(_referencesPreviousTurn, readRecentContext, checkA
       items[0].setAttribute("aria-checked",String(!useApi()));
       items[1].setAttribute("aria-checked",String(useApi()));
       settingsLabel.textContent = availability.api ? "更换 API" : "导入 API";
+      if(availability.native?.device&&availability.local===false)items[0].firstElementChild.textContent="选择模型";
+      renderModels();
     }
     panel.addEventListener("keydown",event => {
-      const index = items.indexOf(document.activeElement);
+      const visible=items.filter(it=>!it.disabled&&!it.hidden&&(!details.hidden||!details.contains(it)));
+      const index = visible.indexOf(document.activeElement);
       if (event.key === "Escape") { event.preventDefault(); return closeMenu(true); }
       if (event.key === "Tab") return closeMenu();
       if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
       event.preventDefault();
-      items[(index+(event.key === "ArrowDown" ? 1 : -1)+items.length)%items.length].focus();
+      visible[(index+(event.key === "ArrowDown" ? 1 : -1)+visible.length)%visible.length].focus();
     });
     menu = {panel,trigger,editor,chat,refresh};
     refresh();
@@ -615,6 +715,10 @@ export function isComposerTarget(target,port) {
   } catch {return false;}
 }
 
+const modelListeners=new Set();
+const localEngine=createLocal(undefined,{onChange(){
+  localEngine.state().then(state=>{for(const send of modelListeners)send(state)}).catch(()=>{});
+}});
 async function attachButton(target) {
   const socket = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
@@ -634,12 +738,13 @@ async function attachButton(target) {
   let settingsWindow;
   async function publishAvailability(contextId, saved = false) {
     const current=++probeId;
-    const [api,localState] = await Promise.all([
-      readApiConfig(undefined,"Metadata").then(Boolean,() => false),probeLocalModel()
+    const [api,{localState,native}] = await Promise.all([
+      readApiConfig(undefined,"Metadata").then(Boolean,() => false),
+      localEngine.status().catch(async()=>({localState:await probeLocalModel()}))
     ]);
     const local=localState==="ready";
     if ((current===probeId || saved) && worlds.get(contextId)===mainFrame && socket.readyState === WebSocket.OPEN)
-      evaluate(`window.__localDraftAvailability?.(${JSON.stringify({api,local,localState})},${saved})`,contextId);
+      evaluate(`window.__localDraftAvailability?.(${JSON.stringify({api,local,localState,native})},${saved})`,contextId);
   }
   function openApiSettings(contextId) {
     if (settingsWindow?.pid) {
@@ -653,7 +758,13 @@ async function attachButton(target) {
     settingsWindow.once("error",clear);
   }
   const abortRequests=()=>{requests.forEach(controller=>controller.abort());requests.clear();};
-  socket.onclose = abortRequests;
+  const sendModels=state=>{
+    if(!mainFrame)return;
+    for(const [ctx,frame] of worlds)if(frame===mainFrame)
+      evaluate("window.__localDraftModels?.("+JSON.stringify(state)+")",ctx);
+  };
+  modelListeners.add(sendModels);
+  socket.onclose = ()=>{modelListeners.delete(sendModels);abortRequests()};
   socket.onmessage = async ({data}) => {
     const message = JSON.parse(data);
     if (message.id && message.id===frameRequest) mainFrame=message.result?.frameTree?.frame?.id;
@@ -678,6 +789,15 @@ async function attachButton(target) {
     const contextId = message.params.executionContextId;
     if (payload?.availability === true) return publishAvailability(contextId);
     if (payload?.settings === true) return openApiSettings(contextId);
+    if (payload?.modelAction && typeof payload.modelAction==="object") {
+      try {await localEngine.command(payload.modelAction)}
+      catch {
+        const state=await localEngine.state().catch(()=>null);
+        if(state)sendModels({...state,warning:"操作未完成，请检查模型和服务状态"});
+        return;
+      }
+      return publishAvailability(contextId);
+    }
     if (typeof payload?.key !== "string" || payload.key.length !== 36) return;
     const {key, text, context, cancel, translate, api} = payload;
     if (cancel) {
@@ -702,7 +822,9 @@ async function attachButton(target) {
         if (api === true && translate !== true && !options.api && !controller.signal.aborted) openApiSettings(contextId);
         options.onDecision=reason=>{options.reason=reason;};
         rewritten = api === true && translate !== true && !options.api ? {status:"api-config",text:""} :
-          translate === true ? await translateDraft(text, fetch, options) : await rewriteDraft(text, context, fetch, options);
+          options.api ? await rewriteDraft(text,null,fetch,options) :
+          await localEngine.run(transport=>translate === true ? translateDraft(text,transport,options) :
+            rewriteDraft(text,context,transport,options),controller.signal);
         if (rewritten.status==="invalid" && options.reason==="low-value") rewritten.status="low-value";
       }
     } catch {
@@ -748,6 +870,7 @@ async function monitorWindows(port) {
     await new Promise(r=>setTimeout(r,attached.size?5000:1500));
   } while(true);
   for(const socket of attached.values()) socket.close();
+  localEngine.close();
 }
 
 async function diagnose(port) {

@@ -712,3 +712,58 @@ test("live Codex button enhances and undoes Chinese drafts and selections, and p
       assert.doesNotMatch(result.after,/先确认原稿|identify the requested target and outcome/iu);
     }
   });
+
+test("native models stay in the moon menu and only emit allowlisted actions",{skip:!port},async()=>{
+  const actual=await renderFixture(function(document,window,install,references){
+    document.body.innerHTML='<form><div class="ProseMirror" contenteditable="true"><p>保留草稿</p></div><button aria-label="添加文件等内容">+</button></form>';
+    const calls=[];
+    window.__requestLocalDraftRewrite=x=>calls.push(JSON.parse(x));
+    install(references,()=>[]);
+    const native={selected:"9b",preferred:"9b",device:"RTX 4070",backend:"Vulkan0",loaded:true,ollama:true,
+      items:[{id:"9b",source:"existing",size:5629109120},{id:"4b",size:2648593216,partial:1024}]};
+    const update=()=>window.__localDraftAvailability({local:true,api:false,native});
+    update();
+    const trigger=document.querySelector("[data-local-draft-menu-trigger]");
+    trigger.click();
+    document.querySelector("[data-local-models]").click();
+    const get=id=>document.querySelector('[data-local-model="'+id+'"]');
+    const menu=document.querySelector("[data-local-draft-menu]");
+    const resume=get("4b").textContent.includes("继续");
+    get("4b").click();
+    native.progress={id:"4b",received:1324296608};
+    update();
+    const progress=menu.textContent.includes("50%");
+    get("4b").click();
+    native.progress=null;
+    update();
+    get("ollama").click();
+    get("release").click();
+    trigger.click();
+    return {calls:calls.map(c=>c.modelAction),resume,progress,closed:!menu.isConnected,draft:document.querySelector(".ProseMirror").innerText};
+  });
+  assert.deepEqual(actual,{calls:[{action:"download",id:"4b"},{action:"pause",id:"4b"},{action:"use",id:"ollama"},{action:"release"}],
+    resume:true,progress:true,closed:true,draft:"保留草稿"});
+});
+
+test("moon menu handles a fresh PC without Ollama and recovers after the first download",{skip:!port},async()=>{
+  const actual=await renderFixture(function(document,window,install,references){
+    document.body.innerHTML='<form><div class="ProseMirror" contenteditable="true"><p>未发送</p></div><button aria-label="添加文件等内容">+</button></form>';
+    const requests=[];
+    window.__requestLocalDraftRewrite=payload=>requests.push(JSON.parse(payload));
+    install(references,()=>[]);
+    const native={selected:"ollama",preferred:"4b",device:"CPU",backend:"none",loaded:false,ollama:false,
+      items:[{id:"9b",size:5629109120},{id:"4b",size:2648593216}]};
+    window.__localDraftAvailability({local:false,localState:"offline",api:false,native});
+    const find=selector=>document.querySelector("[data-local-"+selector+"]");
+    find("draft-menu-trigger").click();
+    find("models").click();
+    const wasDisabled=find("draft-rewrite").getAttribute("aria-disabled");
+    const hidden=find('model="ollama"').hidden;
+    const start=find('model="4b"');
+    start.click();
+    window.__localDraftModels({...native,selected:"4b",items:[native.items[0],{...native.items[1],source:"managed"}]});
+    const ready=find("draft-rewrite").getAttribute("aria-disabled");
+    return {wasDisabled,hidden,ready,calls:requests.map(r=>r.modelAction),selected:start.textContent.includes("✓"),draft:document.querySelector(".ProseMirror").innerText};
+  });
+  assert.deepEqual(actual,{wasDisabled:"true",hidden:true,ready:"false",calls:[{action:"download",id:"4b"}],selected:true,draft:"未发送"});
+});

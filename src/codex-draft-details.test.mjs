@@ -106,13 +106,13 @@ test("requires a clean semantic review even when protected literals are unchange
   for (const audit of [{verdict:"fail",issues:["grounding"]},{verdict:"uncertain",issues:[]},{verdict:"pass",issues:["meaning"]},{verdict:"pass",issues:[],extra:true}]) {
     const {result,calls}=await check(draft,candidate(prompt,"增强按钮"),{audit});
     assert.deepEqual(result,invalid);
-    assert.equal(calls.length,2);
+    assert.equal(calls.length,["fail","uncertain"].includes(audit.verdict)?3:2);
   }
 });
 
-test("a missing referent produces one question and a confirmed procedure can be integrated",async () => {
+test("a missing referent requires conditional instructions and a confirmed procedure can be integrated",async () => {
   const unknown = "把这两个版本对比一下。";
-  assert.equal((await check(unknown,candidate("要对比的是哪两个版本？","这两个版本"))).result.text,"要对比的是哪两个版本？");
+  assert.deepEqual((await check(unknown,candidate("要对比的是哪两个版本？","这两个版本"))).result,invalid);
   assert.deepEqual((await check(unknown,candidate("运行对比。要对比的是哪两个版本？","这两个版本"))).result,invalid);
   const context = [{user:"我确认验收步骤：先测中文路由，再测英文路由。",assistant:"可以考虑发布。"}];
   const draft = "按刚确认的步骤验证，不要改代码。";
@@ -183,18 +183,18 @@ test("enhancement retains placeholders even when the reviewer would approve thei
   const draft = "检查欢迎语中的 {{name}} 称呼";
   const {result,calls} = await check(draft,candidate("预览欢迎语并核对显示的用户称呼。","检查欢迎语"));
   assert.deepEqual(result,invalid);
-  assert.equal(calls.length,2);
+  assert.equal(calls.length,3);
   assert.match(JSON.parse(calls[1].body).messages[0].content,/Restore every original/);
 });
 
-test("a greeting avoids inference and an unchanged draft avoids another request", async () => {
+test("a greeting avoids inference and a repeated draft has bounded retries", async () => {
   const greeting = await check("你好",{prompt:"你好",evidence:[]});
   assert.deepEqual(greeting.result,{status:"ok",text:"你好"});
   assert.equal(greeting.calls.length,0);
   const draft = "说明什么是请求超时。";
   const {result,calls} = await check(draft,{prompt:draft,evidence:[]});
   assert.deepEqual(result,{status:"ok",text:draft});
-  assert.equal(calls.length,1);
+  assert.equal(calls.length,3);
 });
 
 test("task keywords and text selection do not inject unrelated instructions", async () => {
@@ -206,4 +206,39 @@ test("task keywords and text selection do not inject unrelated instructions", as
     assert.doesNotMatch(rules,/follow the configuration|按钮交互场景|surrounding characters/);
     if (selection) assert.match(rules,/single paragraph/);
   }
+});
+
+test("hosted retries stay bounded, do not include conversation history and audit the replacement",async()=>{
+  const draft="去修复", prompt="先确认故障对象，再对照预期与实际定位原因，修复并复测。";
+  const calls=[];
+  const ctx=[{user:"上个任务的对象不应传给远程服务",assistant:"上个任务的说明"}];
+  const result=await rewriteDraft(draft,ctx,async(url,req)=>{
+    calls.push(JSON.parse(req.body));
+    const value=[candidate(draft,draft),candidate(prompt,draft),pass][calls.length-1];
+    return {ok:true,json:async()=>({choices:[{finish_reason:"stop",message:{content:JSON.stringify(value)}}]})};
+  },{api,detailed:true});
+  assert.deepEqual(result,{status:"ok",text:prompt});
+  assert.equal(calls.length,3);
+  assert.doesNotMatch(JSON.stringify(calls),/上个任务/);
+  assert.equal(JSON.parse(calls[2].messages[1].content).candidate,prompt);
+});
+test("abort during regeneration prevents all subsequent requests and writeback",async()=>{
+  const draft="优化文章里的术语。";
+  const ctrl=new AbortController();
+  let count=0;
+  const result=await rewriteDraft(draft,null,async()=>{
+    if(++count===2)ctrl.abort();
+    return reply(candidate(draft,draft));
+  },{detailed:true,signal:ctrl.signal});
+  assert.equal(count,2);
+  assert.deepEqual(result,{status:"cancelled",text:""});
+});
+test("benchmark eligibility excludes retained drafts, punctuation edits, clarification and field leakage",async()=>{
+  const {eligible,acceptanceCases}=await import("./benchmark.mjs");
+  assert.equal(acceptanceCases().length,100);
+  const base={draft:"去修复",changed:true,reason:"accepted"};
+  for(const text of ["去修复！","请问修复哪个对象？","先确认对象，quote:去修复"]){
+    assert.equal(eligible({...base,text}),false);
+  }
+  assert.equal(eligible({...base,text:"先确认故障对象，再对照预期与实际结果定位原因并修复。"}),true);
 });

@@ -16,7 +16,7 @@ try {
     $item=Join-Path $full $name
     if(Test-Path -LiteralPath $item -PathType Leaf){Remove-Item -LiteralPath $item -Force}
   }
-  foreach($name in @('runtime','src')){
+  foreach($name in @('runtime\cuda','runtime\engine','runtime','src')){
     $item=Join-Path $full $name
     if((Test-Path -LiteralPath $item) -and !(Get-ChildItem -LiteralPath $item -Force)){Remove-Item -LiteralPath $item -Force}
   }

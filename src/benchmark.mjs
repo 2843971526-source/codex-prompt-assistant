@@ -1,4 +1,5 @@
-// Opt in with node src/benchmark.mjs. Only local Ollama, synthetic drafts, no transcripts.
+// Synthetic samples only. Default Ollama, --local uses the selected offline backend.
+import {readFileSync} from "node:fs";
 import {rewriteDraft} from "./codex-draft-rewrite.mjs";
 const context=[{user:"Codex 重新打开后，输入框旁的增强提示词按钮不见了。只修按钮，不改变原有配色。",assistant:"建议先核对重启后按钮是否挂载，检查初始化时机，再修复并复测。"}];
 export const baseline=[
@@ -36,6 +37,23 @@ export const holdout=[
  ['signal','还是不行',[{user:"复制链接后剪贴板没有更新。",assistant:"建议看点击前后的内容。"}]],
  ['phone','优化手机上切换标签页的手感，保留现有布局。',null]
 ];
+export function acceptanceCases(){
+  const lines=readFileSync(new URL("./acceptance.txt",import.meta.url),"utf8").trim().split(/\r?\n/);
+  if(lines.length!==100 || new Set(lines.map(line=>line.split("|")[0])).size!==100)throw Error("Expected 100 distinct drafts");
+  return lines.map((line,i)=>{
+    const [draft,user,assistant]=line.split("|");
+    return [String(i+1),draft,user?[{user,assistant}]:null,user===""];
+  });
+}
+
+// Machine eligibility is necessary, never a substitute for reading the result.
+export function eligible(row){
+  if(!row.changed||row.reason!=="accepted")return false;
+  const key=s=>s.normalize("NFKC").replace(/[\p{P}\s]/gu,"");
+  return key(row.text)!==key(row.draft) &&
+    !/^(?:请问|请提供|请指定|请明确|哪[些个两种]|什么).{0,50}[?？。]$/u.test(row.text) &&
+    !/(?:^|[，,；;。\n])\s*(?:quote|evidence|prompt)\s*[:：]/iu.test(row.text);
+}
 export async function run(cases,transport=fetch,report=console.log) {
   const rows=[];
   for(const [id,draft,ctx,selection] of cases){
@@ -48,13 +66,23 @@ export async function run(cases,transport=fetch,report=console.log) {
     },{selection:!!selection,detailed:true,onDecision:r=>reason=r});
     const row={id,draft,reason,calls,ms:Math.round(performance.now()-start),
       changed:result.status==="ok" && !!result.text && result.text!==draft, text:result.text};
+    row.eligible=eligible(row);
     rows.push(row);
     report(JSON.stringify(row));
     if(["offline","missing-model","service-error"].includes(result.status)) throw Error(result.status);
   }
   const times=rows.map(r=>r.ms).sort((a,b)=>a-b);
   report(JSON.stringify({total:rows.length,changed:rows.filter(r=>r.changed).length,
-    medianMs:(times[Math.floor((times.length-1)/2)]+times[Math.floor(times.length/2)])/2}));
+    eligible:rows.filter(r=>r.eligible).length,medianMs:(times[Math.floor((times.length-1)/2)]+times[Math.floor(times.length/2)])/2}));
   return rows;
 }
-if(import.meta.main)for(const cases of [baseline,additional,holdout])await run(cases);
+if(import.meta.main){
+  const local=process.argv.includes('--local')?(await import('./local-engine.mjs')).createLocal():null;
+  try {
+    for(const cases of process.argv.includes('--acceptance')?[acceptanceCases()]:[baseline,additional,holdout]){
+      if(!local){await run(cases);continue}
+      const rows=await local.run(send=>run(cases,send));
+      if(!Array.isArray(rows))throw Error('Local test failed: '+rows.status);
+    }
+  }finally{local?.close()}
+}

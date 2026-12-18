@@ -53,5 +53,5 @@ try {
     Start-InstalledWatcher
   }
   Write-Host "Installed to: $InstallPath"
-  if (-not $TestMode -and -not $Quiet) { Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('安装完成。请从开始菜单运行 Start Codex with Prompt Assistant。若 Codex 已在运行且按钮未显示，请先退出 Codex 后使用该入口。本地增强需要启动 Ollama 并安装 qwen3.5:9b，也可通过月牙导入 API。','Codex Prompt Assistant') | Out-Null }
+  if (-not $TestMode -and -not $Quiet) { Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('安装完成。请从开始菜单运行 Start Codex with Prompt Assistant。若 Codex 已在运行且按钮未显示，请先退出 Codex 后使用该入口。点月牙打开本地模型，复用已有权重或下载 Qwen3.5。也可导入 API。','Codex Prompt Assistant') | Out-Null }
 } catch { [Console]::Error.WriteLine($_.Exception.Message); if (-not $TestMode -and -not $Quiet) { Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show($_.Exception.Message,'Installation failed') | Out-Null }; exit 1 }

@@ -10,7 +10,43 @@ function Get-AssistantRuntime([string]$Source) {
   if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=OpenJS Foundation(?:,|$)') {
     throw 'Could not verify the OpenJS Foundation signature on node.exe.'
   }
+  foreach ($entry in $CudaManifest.PSObject.Properties) {
+    $asset=Join-Path $Source ('runtime\cuda\'+$entry.Name)
+    if (!(Test-Path -LiteralPath $asset -PathType Leaf) -or (Get-FileHash -LiteralPath $asset).Hash -ne $entry.Value) {
+      throw "Missing or modified accelerator file: $($entry.Name)."
+    }
+  }
+  foreach ($entry in $EngineManifest.PSObject.Properties) {
+    $asset=Join-Path $Source ('runtime\engine\'+$entry.Name)
+    if (!(Test-Path -LiteralPath $asset -PathType Leaf) -or (Get-FileHash -LiteralPath $asset).Hash -ne $entry.Value) {
+      throw "Missing or modified llama.cpp file: $($entry.Name). Download a fresh Windows package."
+    }
+  }
   return $path
+}
+
+$manifestPath=Join-Path $PSScriptRoot 'src\engine-files.json'
+if((Get-FileHash -LiteralPath $manifestPath).Hash -ne '2447BD356F65914CFBAA7A3D28CA738822989A1618CF9A8EDFC2A86BF1993245'){
+  throw 'Unexpected llama.cpp file manifest.'
+}
+$EngineManifest=Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$EngineFiles=@('src\local-engine.mjs','src\engine-files.json','src\cuda-files.json')
+$cudaPath=Join-Path $PSScriptRoot 'src\cuda-files.json'
+if((Get-FileHash -LiteralPath $cudaPath).Hash -ne '102501F50BCE15FEFAB048779CBA405D6E04BE7C7F187C0DBB4156712A93C16A'){
+  throw 'Unexpected accelerator file manifest.'
+}
+$CudaManifest=$null
+$CudaFiles=@()
+if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'runtime\cuda') -PathType Container){
+  $CudaManifest=Get-Content -LiteralPath $cudaPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  foreach($name in $CudaManifest.PSObject.Properties.Name) {
+    if($name -notmatch '^[A-Za-z0-9][-_A-Za-z0-9.]+$'){throw 'Invalid accelerator file name'}
+    $CudaFiles+=('runtime\cuda\'+$name)
+  }
+}
+foreach($name in $EngineManifest.PSObject.Properties.Name) {
+  if($name -notmatch '^[A-Za-z0-9][-A-Za-z0-9.]+$'){throw 'Invalid engine file name'}
+  $EngineFiles+=('runtime\engine\'+$name)
 }
 
 $CodexAssistantFiles=@('runtime\node.exe','runtime\NODE-LICENSE.txt','src\codex-draft-button.mjs',
@@ -20,11 +56,15 @@ $CodexAssistantFiles=@('runtime\node.exe','runtime\NODE-LICENSE.txt','src\codex-
   'src\opencode-native-renderer.js','src\patch-opencode.mjs','assistant-files.ps1',
   'launch.ps1','watch.vbs','launch.vbs','uninstall.ps1','diagnose.ps1','README.md')
 
+$CodexAssistantFiles+=$EngineFiles + $CudaFiles + @('src\local-engine.test.mjs','src\acceptance.txt')
+
 function Stop-AssistantProcesses([string]$Root,[switch]$CheckOnly) {
   $node=Join-Path $Root 'runtime\node.exe'
   $scripts=@('src\codex-draft-watch.mjs','src\codex-draft-button.mjs')
+  $owner=Join-Path $Root 'src\local-engine.mjs'
   $owned=@(Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object {$_.ExecutablePath -eq $node})
   foreach($p in $owned) {
+    if($p.CommandLine -and $p.CommandLine.Contains($owner) -and $p.CommandLine.Contains('--owner')){continue}
     if (!$p.CommandLine -or !($scripts | Where-Object {$p.CommandLine.Contains((Join-Path $Root $_))})) {
       throw 'Another program is using the private Node runtime. Close it before updating.'
     }
@@ -43,6 +83,13 @@ function Stop-AssistantProcesses([string]$Root,[switch]$CheckOnly) {
       }
     }
   }
+  # The model owner exits when the bridge disconnects. Do not kill unrelated servers.
+  foreach($p in $owned){
+    if($p.CommandLine -and $p.CommandLine.Contains($owner)){
+      $running=Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+      if($running -and $running.Path -eq $node -and !$running.WaitForExit(7000)){throw 'Release the local model before updating.'}
+    }
+  }
 }
 
 function Install-AssistantFiles([string]$Source,[string]$Destination,[string[]]$Files,[scriptblock]$Commit) {
@@ -55,7 +102,7 @@ function Install-AssistantFiles([string]$Source,[string]$Destination,[string[]]$
       if (!(Test-Path -LiteralPath $from -PathType Leaf)) { throw "Missing package file: $name" }
       $directory = Split-Path -Parent $to
       New-Item -ItemType Directory -Path $directory -Force | Out-Null
-      foreach ($p in @($Destination,$directory,$to)) {
+      foreach ($p in @($Destination,(Split-Path -Parent $directory),$directory,$to)) {
         if ((Test-Path -LiteralPath $p) -and ((Get-Item -LiteralPath $p -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Unsafe installation path: $p" }
       }
       $existed = Test-Path -LiteralPath $to -PathType Leaf

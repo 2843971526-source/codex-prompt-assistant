@@ -40,6 +40,7 @@ function Assert-OpenCodeClosed {
     throw '请完全退出 OpenCode 后重试。未关闭应用，也未替换程序包。'
   }
 }
+$files+=$EngineFiles
 try {
   if(!$CheckOnly){Assert-OpenCodeClosed}
   $patchArgs=@((Join-Path $PSScriptRoot 'src\patch-opencode.mjs'),$archive,$stage,$action)
